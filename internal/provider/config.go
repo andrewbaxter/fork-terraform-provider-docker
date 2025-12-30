@@ -20,6 +20,7 @@ import (
 	"github.com/docker/cli/cli/connhelper"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
+	"github.com/docker/go-connections/tlsconfig"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -60,7 +61,7 @@ func (c *Config) Hash() uint64 {
 }
 
 // buildHTTPClientFromBytes builds the http client from bytes (content of the files)
-func buildHTTPClientFromBytes(caPEMCert, certPEMBlock, keyPEMBlock []byte) (*http.Client, error) {
+func buildHTTPClientFromBytes(caPEMCert, certPEMBlock, keyPEMBlock []byte, insecureSkipVerify bool) (*http.Client, error) {
 	tlsConfig := &tls.Config{}
 	if certPEMBlock != nil && keyPEMBlock != nil {
 		tlsCert, err := tls.X509KeyPair(certPEMBlock, keyPEMBlock)
@@ -78,6 +79,9 @@ func buildHTTPClientFromBytes(caPEMCert, certPEMBlock, keyPEMBlock []byte) (*htt
 			return nil, errors.New("could not add RootCA pem")
 		}
 		tlsConfig.RootCAs = caPool
+	}
+	if insecureSkipVerify {
+		tlsConfig.InsecureSkipVerify = true
 	}
 
 	tr := defaultTransport()
@@ -121,7 +125,16 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 	configHash := config.Hash()
 	cached, found := c.clientCache.Load(configHash)
 
-	if found {
+	insecureSkipVerify := false
+	insecureSkipVerify0, ok := d.GetOk("insecure_skip_verify")
+	if ok {
+		insecureSkipVerify0 := insecureSkipVerify0.(bool)
+		if insecureSkipVerify0 {
+			insecureSkipVerify = true
+		}
+	}
+
+	if found && !insecureSkipVerify {
 		log.Printf("[DEBUG] Found cached client! Hash:%d Host:%s", configHash, config.Host)
 		return cached.(*client.Client), nil
 	}
@@ -135,7 +148,7 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 			return nil, fmt.Errorf("cert_path must not be specified")
 		}
 
-		httpClient, err := buildHTTPClientFromBytes([]byte(config.Ca), []byte(config.Cert), []byte(config.Key))
+		httpClient, err := buildHTTPClientFromBytes([]byte(config.Ca), []byte(config.Cert), []byte(config.Key), insecureSkipVerify)
 		if err != nil {
 			return nil, err
 		}
@@ -155,9 +168,23 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 		ca := filepath.Join(config.CertPath, "ca.pem")
 		cert := filepath.Join(config.CertPath, "cert.pem")
 		key := filepath.Join(config.CertPath, "key.pem")
+
+		tlsConfig, err := tlsconfig.Client(tlsconfig.Options{
+			CAFile:             ca,
+			CertFile:           cert,
+			KeyFile:            key,
+			ExclusiveRootPools: true,
+			InsecureSkipVerify: insecureSkipVerify,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create tls config: %w", err)
+		}
+		tr := defaultTransport()
+		tr.TLSClientConfig = tlsConfig
+
 		dockerClient, err = client.NewClientWithOpts(
 			client.WithHost(config.Host),
-			client.WithTLSClientConfig(ca, cert, key),
+			client.WithHTTPClient(&http.Client{Transport: tr}),
 			client.WithAPIVersionNegotiation(),
 		)
 		if err != nil {
@@ -181,13 +208,22 @@ func (c *ProviderConfig) MakeClient(ctx context.Context, d *schema.ResourceData)
 		}
 	} else {
 		// If there is no ssh://, then just return the direct client
+		tlsConfig, err := tlsconfig.Client(tlsconfig.Options{
+			InsecureSkipVerify: insecureSkipVerify,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create tls config: %w", err)
+		}
+		tr := defaultTransport()
+		tr.TLSClientConfig = tlsConfig
 		dockerClient, err = client.NewClientWithOpts(
 			client.WithHost(config.Host),
+			client.WithHTTPClient(&http.Client{Transport: tr}),
 			client.WithAPIVersionNegotiation(),
 		)
-	}
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if config.DisableDockerDaemonCheck {
